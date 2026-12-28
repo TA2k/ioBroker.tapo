@@ -39,6 +39,8 @@ export default class P100 implements TpLinkAccessory {
   // or a poll racing a command) would decrypt a response with the wrong seq and
   // yield garbage ("Expected double-quoted property name in JSON ...").
   private _requestLock: Promise<unknown> = Promise.resolve();
+  // Suppresses the "no child device list" warning after the first one (one warning per process).
+  private _childListWarningShown = false;
 
   protected tpLinkCipher!: TpLinkCipher;
   protected newTpLinkCipher!: NewTpLinkCipher;
@@ -606,18 +608,38 @@ export default class P100 implements TpLinkAccessory {
 
     return this.sendRequest(payload);
   }
+  /**
+   * Requests the child device list of a hub (SMART.KASAHUB, SMART.TAPOHUB) and returns the
+   * complete response envelope, i.e. the object with `error_code` and `result.child_device_list`.
+   * Callers check `error_code` and feed the untouched `result` into json2iob.
+   *
+   * This must not go through sendRequest(): for TPAP and legacy logins that method reduces every
+   * answer to a boolean, which made hubs appear as "childless".
+   */
   async getChildDevices(): Promise<any> {
     // SMART-protocol hubs (KH100, H100) use get_child_device_list; fall back to the
     // camera-style getChildDeviceList when that method is unknown (-1002).
-    const result: any = await this.sendRequest(
-      JSON.stringify({ method: 'get_child_device_list', params: { start_index: 0 } }),
-    );
-    if (result && Number(result.error_code) === 0) {
-      return result;
+    try {
+      const result: any = await this.sendCommandEnvelope('get_child_device_list', { start_index: 0 });
+      if (result && Number(result.error_code) === 0) {
+        this._childListWarningShown = false;
+        return result;
+      }
+    } catch (error: any) {
+      this.log.debug(`get_child_device_list failed on ${this.ip}: ${error?.message || error}`);
     }
-    return this.sendRequest(
-      JSON.stringify({ method: 'getChildDeviceList', params: { childControl: { start_index: 0 } } }),
-    );
+    try {
+      return await this.sendCommandEnvelope('getChildDeviceList', { childControl: { start_index: 0 } });
+    } catch (error: any) {
+      // Report once per process: without this a hub silently shows up without its sensors/TRVs.
+      if (!this._childListWarningShown) {
+        this._childListWarningShown = true;
+        this.log.warn(
+          `Hub ${this.ip} did not deliver a child device list, its child devices are not available: ${error?.message || error}`,
+        );
+      }
+      return { error_code: -1, message: error?.message || String(error) };
+    }
   }
   async setPowerStateChild(deviceId: string, state: boolean): Promise<boolean> {
     const payload = {
@@ -1093,8 +1115,12 @@ export default class P100 implements TpLinkAccessory {
     return this.handshake_tpap();
   }
 
-  // Generic command method - returns full response
-  async sendCommand(method: string, params?: Record<string, any>): Promise<any> {
+  /**
+   * Sends a device command and returns the complete response envelope (`error_code` + `result`).
+   * Picks the transport of the current login (TPAP, legacy or KLAP), retries once after a
+   * reconnect when the session has expired, and rejects on transport errors.
+   */
+  protected async sendCommandEnvelope(method: string, params?: Record<string, any>): Promise<any> {
     const payload = JSON.stringify({
       method,
       params: params || {},
@@ -1114,7 +1140,7 @@ export default class P100 implements TpLinkAccessory {
     try {
       const response = await handler();
       this._reconnect_counter = 0;
-      return response?.result ?? response;
+      return response;
     } catch (error: any) {
       const code = error.code;
       const shouldReconnect =
@@ -1128,11 +1154,18 @@ export default class P100 implements TpLinkAccessory {
         await doReconnect();
         const response = await handler();
         this._reconnect_counter = 0;
-        return response?.result ?? response;
+        return response;
       }
       this._reconnect_counter = 0;
       throw error;
     }
+  }
+
+  // Generic command method - returns the `result` of the response, or the whole envelope
+  // (e.g. an error_code) when the device did not wrap its answer in `result`.
+  async sendCommand(method: string, params?: Record<string, any>): Promise<any> {
+    const response = await this.sendCommandEnvelope(method, params);
+    return response?.result ?? response;
   }
 
   // --- Plug features ---

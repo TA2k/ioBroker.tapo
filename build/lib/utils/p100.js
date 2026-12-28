@@ -62,6 +62,11 @@ class P100 {
     this._reconnect_counter = 0;
     this._timeout = timeout;
   }
+  log;
+  ipAddress;
+  email;
+  password;
+  timeout;
   _crypto = import_crypto.default;
   _axios = import_axios2.default;
   _utf8 = import_utf8.default;
@@ -88,6 +93,8 @@ class P100 {
   // or a poll racing a command) would decrypt a response with the wrong seq and
   // yield garbage ("Expected double-quoted property name in JSON ...").
   _requestLock = Promise.resolve();
+  // Suppresses the "no child device list" warning after the first one (one warning per process).
+  _childListWarningShown = false;
   tpLinkCipher;
   newTpLinkCipher;
   tpapCipher;
@@ -319,9 +326,8 @@ class P100 {
         return this.handleError(res.data.error_code, "318");
       }
     }).catch((error) => {
-      var _a;
-      this.log.debug("276 Error: " + ((error == null ? void 0 : error.message) || error) + " " + this.ip);
-      if (((_a = error == null ? void 0 : error.message) == null ? void 0 : _a.indexOf("403")) > -1) {
+      this.log.debug("276 Error: " + (error?.message || error) + " " + this.ip);
+      if (error?.message?.indexOf("403") > -1) {
         this.reAuthenticate();
       }
       return false;
@@ -449,7 +455,6 @@ class P100 {
   }
   //TPAP/SPAKE2+ handshake for newer firmware devices
   async handshake_tpap() {
-    var _a, _b;
     this.log.debug("Trying TPAP/SPAKE2+ handshake for " + this.ip);
     this.tpapCipher = new import_tpapCipher.default(this.log, this.ip, this.email, this.password, this.deviceMac, this.port, this.useHttps);
     let pakeList = [2];
@@ -459,8 +464,8 @@ class P100 {
         method: "login",
         params: { sub_method: "discover" }
       }, { timeout: 5e3, httpsAgent: this.getHttpsAgent() });
-      const tpap = (_b = (_a = discoverRes.data) == null ? void 0 : _a.result) == null ? void 0 : _b.tpap;
-      if (tpap == null ? void 0 : tpap.pake) {
+      const tpap = discoverRes.data?.result?.tpap;
+      if (tpap?.pake) {
         pakeList = tpap.pake;
         if (tpap.mac) {
           this.deviceMac = tpap.mac;
@@ -485,16 +490,35 @@ class P100 {
     const payload = '{"method": "set_device_info","params": {"device_on": true},"terminalUUID": "' + this.terminalUUID + '","requestTimeMils": ' + Math.round(Date.now() * 1e3) + "};";
     return this.sendRequest(payload);
   }
+  /**
+   * Requests the child device list of a hub (SMART.KASAHUB, SMART.TAPOHUB) and returns the
+   * complete response envelope, i.e. the object with `error_code` and `result.child_device_list`.
+   * Callers check `error_code` and feed the untouched `result` into json2iob.
+   *
+   * This must not go through sendRequest(): for TPAP and legacy logins that method reduces every
+   * answer to a boolean, which made hubs appear as "childless".
+   */
   async getChildDevices() {
-    const result = await this.sendRequest(
-      JSON.stringify({ method: "get_child_device_list", params: { start_index: 0 } })
-    );
-    if (result && Number(result.error_code) === 0) {
-      return result;
+    try {
+      const result = await this.sendCommandEnvelope("get_child_device_list", { start_index: 0 });
+      if (result && Number(result.error_code) === 0) {
+        this._childListWarningShown = false;
+        return result;
+      }
+    } catch (error) {
+      this.log.debug(`get_child_device_list failed on ${this.ip}: ${error?.message || error}`);
     }
-    return this.sendRequest(
-      JSON.stringify({ method: "getChildDeviceList", params: { childControl: { start_index: 0 } } })
-    );
+    try {
+      return await this.sendCommandEnvelope("getChildDeviceList", { childControl: { start_index: 0 } });
+    } catch (error) {
+      if (!this._childListWarningShown) {
+        this._childListWarningShown = true;
+        this.log.warn(
+          `Hub ${this.ip} did not deliver a child device list, its child devices are not available: ${error?.message || error}`
+        );
+      }
+      return { error_code: -1, message: error?.message || String(error) };
+    }
   }
   async setPowerStateChild(deviceId, state) {
     const payload = {
@@ -566,11 +590,11 @@ class P100 {
           this.log.debug("Device Info: ", response.result);
           return this.getSysInfo();
         } catch (error) {
-          this.log.debug((error == null ? void 0 : error.stack) || error);
+          this.log.debug(error?.stack || error);
           return this.handleError(JSON.parse(decryptedResponse).error_code, "340");
         }
       }).catch((error) => {
-        this.log.debug("371 Error: " + ((error == null ? void 0 : error.message) || error));
+        this.log.debug("371 Error: " + (error?.message || error));
         return error;
       });
     } else if (this.newTpLinkCipher) {
@@ -593,7 +617,6 @@ class P100 {
         params: { seq: data.seq.toString() }
       };
       return this._axios.post(URL2, data.encryptedPayload, config).then((res) => {
-        var _a;
         if (res.data.error_code) {
           return this.handleError(res.data.error_code, "309");
         }
@@ -612,12 +635,11 @@ class P100 {
         } catch (error) {
           this.log.debug("Decrypt/parse error: " + error.message);
           this.log.debug("Status: " + res.status);
-          return this.handleError(((_a = res.data) == null ? void 0 : _a.error_code) || error.message, "480");
+          return this.handleError(res.data?.error_code || error.message, "480");
         }
       }).catch((error) => {
-        var _a;
-        this.log.debug("469 Error: " + ((error == null ? void 0 : error.message) || error));
-        if (((_a = error == null ? void 0 : error.message) == null ? void 0 : _a.indexOf("403")) > -1) {
+        this.log.debug("469 Error: " + (error?.message || error));
+        if (error?.message?.indexOf("403") > -1) {
           this.reAuthenticate();
         }
         return error;
@@ -625,14 +647,13 @@ class P100 {
     } else if (this.tpapCipher && this.tpapCipher.isReady) {
       return this.handleTpapRequest(payload).then((response) => {
         if (!response || response.error_code !== void 0 && response.error_code !== 0) {
-          return this.handleError((response == null ? void 0 : response.error_code) || "unknown", "tpap_getDeviceInfo");
+          return this.handleError(response?.error_code || "unknown", "tpap_getDeviceInfo");
         }
         this.setSysInfo(response.result);
         this.log.debug("Device Info: ", response.result);
         return this.getSysInfo();
       }).catch(async (error) => {
-        var _a;
-        const status = (_a = error.response) == null ? void 0 : _a.status;
+        const status = error.response?.status;
         const code = error.code;
         const needsReconnect = status === 401 || status === 403 || code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || code === "ECONNRESET";
         if (needsReconnect && this._reconnect_counter <= 3) {
@@ -642,7 +663,7 @@ class P100 {
             await this.handshake_tpap();
             const response = await this.handleTpapRequest(payload);
             if (!response || response.error_code !== void 0 && response.error_code !== 0) {
-              return this.handleError((response == null ? void 0 : response.error_code) || "unknown", "tpap_getDeviceInfo_retry");
+              return this.handleError(response?.error_code || "unknown", "tpap_getDeviceInfo_retry");
             }
             this._reconnect_counter = 0;
             this.setSysInfo(response.result);
@@ -839,9 +860,8 @@ class P100 {
       if (this.newTpLinkCipher) {
         const data = this.newTpLinkCipher.encrypt(payload);
         return this.raw_request("request", data.encryptedPayload, "arraybuffer", { seq: data.seq.toString() }).then((res) => {
-          var _a;
           if (!res || !Buffer.isBuffer(res)) {
-            const responseData = (_a = res == null ? void 0 : res.response) == null ? void 0 : _a.data;
+            const responseData = res?.response?.data;
             if (responseData && Buffer.isBuffer(responseData)) {
               try {
                 const decrypted = JSON.parse(this.newTpLinkCipher.decrypt(responseData));
@@ -903,9 +923,12 @@ class P100 {
     this._reconnect_counter++;
     return this.handshake_tpap();
   }
-  // Generic command method - returns full response
-  async sendCommand(method, params) {
-    var _a, _b, _c, _d, _e, _f;
+  /**
+   * Sends a device command and returns the complete response envelope (`error_code` + `result`).
+   * Picks the transport of the current login (TPAP, legacy or KLAP), retries once after a
+   * reconnect when the session has expired, and rejects on transport errors.
+   */
+  async sendCommandEnvelope(method, params) {
     const payload = JSON.stringify({
       method,
       params: params || {},
@@ -917,20 +940,26 @@ class P100 {
     try {
       const response = await handler();
       this._reconnect_counter = 0;
-      return (_a = response == null ? void 0 : response.result) != null ? _a : response;
+      return response;
     } catch (error) {
       const code = error.code;
-      const shouldReconnect = ((_b = error.message) == null ? void 0 : _b.includes("9999")) || ((_c = error.response) == null ? void 0 : _c.status) === 401 || ((_d = error.response) == null ? void 0 : _d.status) === 403 || ((_e = error.message) == null ? void 0 : _e.includes("TPAP cipher not ready")) || code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || code === "ECONNRESET";
+      const shouldReconnect = error.message?.includes("9999") || error.response?.status === 401 || error.response?.status === 403 || error.message?.includes("TPAP cipher not ready") || code === "ECONNABORTED" || code === "ETIMEDOUT" || code === "ECONNREFUSED" || code === "ECONNRESET";
       if (shouldReconnect && this._reconnect_counter <= 3) {
         this._reconnect_counter++;
         await doReconnect();
         const response = await handler();
         this._reconnect_counter = 0;
-        return (_f = response == null ? void 0 : response.result) != null ? _f : response;
+        return response;
       }
       this._reconnect_counter = 0;
       throw error;
     }
+  }
+  // Generic command method - returns the `result` of the response, or the whole envelope
+  // (e.g. an error_code) when the device did not wrap its answer in `result`.
+  async sendCommand(method, params) {
+    const response = await this.sendCommandEnvelope(method, params);
+    return response?.result ?? response;
   }
   // --- Plug features ---
   async setLedEnabled(enabled) {
@@ -1041,7 +1070,7 @@ class P100 {
         this.log.debug("Authenticated successfully " + this.ip);
       }
     } catch (error) {
-      this.log.debug("Reauthenticate failed " + this.ip + ": " + ((error == null ? void 0 : error.message) || error || "unknown"));
+      this.log.debug("Reauthenticate failed " + this.ip + ": " + (error?.message || error || "unknown"));
       throw error;
     }
   }
